@@ -96,6 +96,7 @@
   .gate .cat-name.xxlong{font-size:13px;letter-spacing:0}
   .gate .count{font-size:13px;color:var(--nezu);align-self:flex-end}
   .reorder-bar{display:flex;justify-content:flex-end;align-items:center;gap:14px;flex-wrap:wrap;margin:0 0 12px}
+  .reorder-total{margin-right:auto;font-size:13px;color:var(--nezu);letter-spacing:.1em}
   .reorder-hint{margin-right:auto;font-size:13px;color:var(--nezu);letter-spacing:.04em}
   .gate li.rr{outline:1px dashed var(--nezu);outline-offset:-4px}
   .gate li.rr button{cursor:grab}
@@ -209,6 +210,7 @@
 
   <section class="gate" id="gate">
     <div class="reorder-bar hidden" id="reorderBar">
+      <span class="reorder-total" id="totalCount"></span>
       <span class="reorder-hint hidden" id="reorderHint">動かしたい分野をタップし、移動先の分野をタップ。PCではドラッグでも動かせます。</span>
       <button class="link hidden" id="reorderReset">元の並びに戻す</button>
       <button class="btn quiet" id="reorderBtn">並べ替え</button>
@@ -369,7 +371,7 @@
 const SUPABASE_URL = "https://ldsdlaicexbtsocqalkp.supabase.co";
 const SUPABASE_ANON_KEY = "sb_publishable_bmuZcV-uEyzUO8LgLEkzvA_5cJQnxHC";
 const MASTER_EMAIL = "michihari.natori.note@gmail.com";
-const BUILD = "v24";   // 画面右上に出ます。差し替えたのにここが変わらなければ、古い画面を見ています。
+const BUILD = "v25";   // 画面右上に出ます。差し替えたのにここが変わらなければ、古い画面を見ています。
 
 (() => {
   const CATS = ["小説","俳句","哲学","評論","詩","芸術","社会科学","自然科学","政治家","経済界","音楽","宗教／神話","エッセイ","インフルエンサー","短歌","和歌","戯曲","映画","料理","花","服飾","芸道"];
@@ -519,7 +521,18 @@ const BUILD = "v24";   // 画面右上に出ます。差し替えたのにここ
   const sbInsert = rows => api("", { method:"POST", body:JSON.stringify(rows) });
   const sbUpdate = row  => api(`?id=eq.${encodeURIComponent(row.id)}`, { method:"PATCH", body:JSON.stringify(row) });
   const sbDelete = id   => api(`?id=eq.${encodeURIComponent(id)}`, { method:"DELETE" });
-  async function pull(){ data.entries = (await api("?select=*")).map(fromRow); await saveLocal(); }
+  // Supabase は1回の返答を最大1000行に切る。順に取り続けて、全件をそろえる。
+  async function fetchAllRows(){
+    const out = []; let off = 0;
+    for (;;) {
+      const rows = await api(`?select=*&order=id.asc&limit=1000&offset=${off}`);
+      if (!rows || !rows.length) break;
+      out.push(...rows); off += rows.length;
+      if (off > 200000) break;
+    }
+    return out;
+  }
+  async function pull(){ data.entries = (await fetchAllRows()).map(fromRow); await saveLocal(); }
 
   /* ---------- 並べ替え・表示 ---------- */
   const skey = e => [(e.bc ? -1 : 1) * e.year, e.month || 0, e.day || 0];
@@ -598,6 +611,8 @@ const BUILD = "v24";   // 画面右上に出ます。差し替えたのにここ
     $("#reorderBtn").classList.toggle("primary", reorder);
     $("#reorderBtn").classList.toggle("quiet", !reorder);
     $("#reorderHint").classList.toggle("hidden", !reorder);
+    $("#totalCount").textContent = `全${data.entries.length}名`;
+    $("#totalCount").classList.toggle("hidden", reorder);
     $("#reorderReset").classList.toggle("hidden", !reorder);
     $("#gateList").innerHTML = orderedCats().map(c => {
       const n = data.entries.filter(e => e.cat === c).length;
