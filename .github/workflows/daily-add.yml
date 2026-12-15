@@ -1,0 +1,51 @@
+name: 偉人録 毎日の自動追加
+
+on:
+  schedule:
+    - cron: "0 21 * * *"        # 毎日 日本時間の朝6時（UTCの21時）
+  workflow_dispatch:             # 手動でも動かせる（Actions タブ → Run workflow）
+    inputs:
+      dry_run:
+        description: "試運転にする（true なら保存しない）"
+        default: "true"
+      per_category:
+        description: "1分野あたりの人数"
+        default: "3"
+      only_cats:
+        description: "分野を絞る（例：小説,詩）。空なら9分野すべて"
+        default: ""
+
+concurrency:
+  group: ijin-daily-add
+  cancel-in-progress: false
+
+jobs:
+  add:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 人物を探して追加する
+        run: python scripts/daily_add.py
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+          MASTER_EMAIL: ${{ secrets.MASTER_EMAIL }}
+          MASTER_PASSWORD: ${{ secrets.MASTER_PASSWORD }}
+          # 定期実行（schedule）のときは入力がないので、右側の既定値が使われる
+          DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
+          PER_CATEGORY: ${{ github.event.inputs.per_category || '3' }}
+          ONLY_CATS: ${{ github.event.inputs.only_cats || '' }}
+          GEMINI_MODEL: ${{ vars.GEMINI_MODEL || 'gemini-3.6-flash,gemini-3.8-flash,gemini-3.5-flash-lite' }}
+          USE_SEARCH: ${{ vars.USE_SEARCH || 'false' }}
+          USE_WIKIDATA: ${{ vars.USE_WIKIDATA || 'true' }}
+          MIN_SITELINKS: ${{ vars.MIN_SITELINKS || '15' }}
+          MAX_GEMINI_CALLS: ${{ vars.MAX_GEMINI_CALLS || '16' }}
+          STOP_AT_TOTAL: ${{ vars.STOP_AT_TOTAL || '6000' }}
+          MAX_TOTAL: ${{ vars.MAX_TOTAL || '60' }}
