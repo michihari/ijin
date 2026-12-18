@@ -49,3 +49,7 @@ jobs:
           MAX_GEMINI_CALLS: ${{ vars.MAX_GEMINI_CALLS || '16' }}
           STOP_AT_TOTAL: ${{ vars.STOP_AT_TOTAL || '6000' }}
           MAX_TOTAL: ${{ vars.MAX_TOTAL || '60' }}
+          CONTEMPORARY: ${{ vars.CONTEMPORARY || 'true' }}
+          CONTEMPORARY_PER_DAY: ${{ vars.CONTEMPORARY_PER_DAY || '1' }}
+          MIN_SITELINKS_NOW: ${{ vars.MIN_SITELINKS_NOW || '30' }}
+          CONTEMPORARY_MIN_BIRTH: ${{ vars.CONTEMPORARY_MIN_BIRTH || '1940' }}
