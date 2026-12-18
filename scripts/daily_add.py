@@ -28,6 +28,10 @@
   ONLY_CATS        「小説,詩」のように、分野を絞る
   STOP_AT_TOTAL    登録の総数がこれに達したら追加を止める（既定 6000）
   MAX_TOTAL        1回の実行で追加する上限（既定 60）
+  CONTEMPORARY     false にすると「現代の著名人」の枠を使わない（既定 true）
+  CONTEMPORARY_PER_DAY  その枠で1日に追加する人数（既定 1）
+  MIN_SITELINKS_NOW     その枠での「知られている」の基準（既定 30）
+  CONTEMPORARY_MIN_BIRTH その枠で認める生年の下限（既定 1940）
 """
 import os, sys, json, re, time, datetime, urllib.request, urllib.error, urllib.parse
 
@@ -69,6 +73,12 @@ SCHEMA = {
     }}},
     "required": ["people"],
 }
+
+
+SCHEMA_NOW = json.loads(json.dumps(SCHEMA))
+_item = SCHEMA_NOW["properties"]["people"]["items"]
+_item["properties"]["unsettled_reason"] = {"type": "string"}
+_item["required"] = _item["required"] + ["unsettled_reason"]
 
 
 def log(*a):
@@ -171,6 +181,56 @@ def build_prompt(cat, scope, existing, n, era, avoid=()):
 結果は指定のJSONで返すこと。"""
 
 
+def build_prompt_now(cat, scope, existing, recent_now, n, this_year, min_birth, avoid=()):
+    names = "、".join(existing) if existing else "（まだいない）"
+    recent = "、".join(recent_now) if recent_now else "（まだない）"
+    avoid_txt = ("\n次の人物は、すでに候補にしたので除くこと：" + "、".join(avoid)) if avoid else ""
+    return f"""あなたは「偉人録」という、人類史の人物を時代順に記録するサイトの編集者です。
+今回は特別な枠で、分野「{cat}」（{scope}）から、現代の人物を{n}人、提案してください。
+
+この枠の趣旨
+- 名前が世界的によく知られているが、歴史的な評価はまだ定まっていない人物。
+- 現在も活動している人物、または、ここ10年ほどのうちに亡くなった人物。生まれは{min_birth}年以降。
+- 功績と、批判や論争の両方が、いま進行形で語られている公人であること。
+
+条件
+- 実在の公人だけ。一般人は選ばない。{this_year - 25}年より後に生まれた人物は選ばない。
+- 犯罪の捜査や裁判が進行中の人物、重大な疑惑が未解決の人物は選ばない。
+- 政治的な立場（右・左）、国、性別が偏らないように。下の「最近この枠で追加した人物」と、国や立場が重ならないようにする。
+- 下の「登録済み」にいない人物。同じ人の別の表記も重複とみなす。{avoid_txt}
+- 生年は、あなたが確実に知っているものだけを書く。あとで公開の百科データと照合し、食い違えば捨てられる。
+- english_name は、英語版Wikipediaの見出しになっている綴りを書く。
+- 存命の人物は death_year を null にする。
+- 確かな情報だけを書けた人物は confidence を "high"、迷いがあれば "medium" か "low" にする。
+- summary は日本語で、2〜4文（80〜300字）。事実だけを書く。その人が何を成し、何で知られるかを、具体的に。
+  功績と、批判や論争の両方を、同じ重さで、事実として書く。評価や推測、断定的な形容は書かない。
+  確認できないことは書かない。「〜とされる」は、出典のある話に限る。
+- unsettled_reason は、日本語で1〜2文（20〜150字）。どの点で評価が分かれているかを、中立に書く。
+- name は、日本で最も通用している表記にする。
+
+最近この枠で追加した人物：{recent}
+登録済み（{cat}）：{names}
+
+結果は指定のJSONで返すこと。"""
+
+
+def validate_now(p, seen_norm, this_year, min_birth):
+    why = validate(p, seen_norm, this_year)
+    if why:
+        return why
+    by, dy = int(p["birth_year"]), p.get("death_year")
+    if p["birth_is_bc"] or by < min_birth:
+        return f"{min_birth}年より前の生まれ（現代の枠ではない）"
+    if by > this_year - 25:
+        return "若すぎる"
+    if dy is not None and int(dy) < this_year - 15:
+        return "亡くなって15年以上たっている（現代の枠ではない）"
+    r = str(p.get("unsettled_reason", "")).strip()
+    if not (10 <= len(r) <= 250):
+        return "評価が分かれる点の記述がない"
+    return None
+
+
 def extract_json(text):
     t = text.strip()
     t = re.sub(r"^```(?:json)?\s*|\s*```$", "", t, flags=re.S)
@@ -189,11 +249,11 @@ class Gemini:
         self.max_calls, self.calls, self.i = max_calls, 0, 0
         self.exhausted = False
 
-    def _one(self, model, prompt):
+    def _one(self, model, prompt, schema=None):
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
         # temperature などの指定は、新しいモデルで無視される・エラーになるため付けない
         body = {"contents": [{"role": "user", "parts": [{"text": prompt}]}],
-                "generationConfig": {"responseMimeType": "application/json", "responseJsonSchema": SCHEMA}}
+                "generationConfig": {"responseMimeType": "application/json", "responseJsonSchema": schema or SCHEMA}}
         if self.use_search:
             body["tools"] = [{"google_search": {}}]
         st, j = http_json("POST", url, {"x-goog-api-key": self.key}, body)
@@ -215,7 +275,7 @@ class Gemini:
         except ValueError as e:
             return 200, [], grounded, f"返答を読み取れません: {e}"
 
-    def ask(self, prompt):
+    def ask(self, prompt, schema=None):
         """戻り値: (人物のリスト, 検索で裏づけを取ったか, エラー文)"""
         while self.i < len(self.models):
             if self.calls >= self.max_calls:
@@ -223,7 +283,7 @@ class Gemini:
                 return [], False, f"Geminiの呼び出し上限（{self.max_calls}回）に達した"
             model = self.models[self.i]
             self.calls += 1
-            st, people, grounded, err = self._one(model, prompt)
+            st, people, grounded, err = self._one(model, prompt, schema)
             if st in (429, 404, 403):
                 log(f"    （{model} は使えない：HTTP {st}。次のモデルへ）")
                 self.i += 1
@@ -380,16 +440,21 @@ def validate(p, seen_norm, this_year):
     return None
 
 
-def make_record(p, cat, rec_id, owner, qid=None):
+def make_record(p, cat, rec_id, owner, qid=None, now_year=None):
     dy = p.get("death_year")
     mark = MARK if not qid else f"（自動追加・要確認／Wikidata {qid}）"
+    body = str(p["summary"]).strip()
+    if now_year:                      # 現代の人物の枠
+        body += "\n評価が分かれる点：" + str(p.get("unsettled_reason", "")).strip()
+        body += f"\n（評価は定まっていない。{now_year}年時点の記述）"
+        mark = mark.replace("自動追加・", "自動追加・現代の人物・")
     return {
         "id": rec_id, "cat": cat, "name": str(p["name"]).strip(),
         "year": int(p["birth_year"]), "bc": bool(p["birth_is_bc"]), "month": None, "day": None,
         "d_year": int(dy) if dy is not None else None,
         "d_bc": bool(p.get("death_is_bc")) if dy is not None else False,
         "d_month": None, "d_day": None,
-        "note": str(p["summary"]).strip() + "\n" + mark,
+        "note": body + "\n" + mark,
         "owner": owner,
     }
 
@@ -444,6 +509,64 @@ def main():
     gem = Gemini(gem_key, models, use_search, max_calls)
     added, report = [], []
     stamp = today.strftime("%Y%m%d")
+
+    # ---- 現代の著名人の枠（名前は著名だが、評価が定まっていない人物）。割り当てを使い切る前に、先に行う ----
+    if (env("CONTEMPORARY", "true") or "true").lower() != "false":
+        n_now = int(env("CONTEMPORARY_PER_DAY", "1") or 1)
+        links_now = int(env("MIN_SITELINKS_NOW", "30") or 30)
+        min_birth = int(env("CONTEMPORARY_MIN_BIRTH", "1940") or 1940)
+        now_cats = [c for c in cat_names if (not only or c in only)]
+        if now_cats and n_now > 0:
+            ncat = now_cats[today.timetuple().tm_yday % len(now_cats)]
+            recent_now = [r["name"] for r in existing if "_now_" in r["id"]][-12:]
+            acc, inf, rej, notes = [], [], [], []
+            for attempt in range(2):
+                need = n_now - len(acc)
+                if need <= 0 or gem.exhausted:
+                    break
+                prompt = build_prompt_now(ncat, CATS[ncat], by_cat[ncat], recent_now, need, this_year, min_birth,
+                                          avoid=rej + [a["name"] for a in acc])
+                people, grounded, err = gem.ask(prompt, SCHEMA_NOW)
+                if err:
+                    notes.append(f"Gemini: {err}")
+                    break
+                if use_search and not grounded:
+                    notes.append("検索による裏づけなし（採用しない）")
+                    break
+                for p in people:
+                    nm = str(p.get("name", "?"))
+                    why = validate_now(p, seen_norm, this_year, min_birth)
+                    info = None
+                    if not why and use_wd:
+                        ok, why, info = wd_verify(p, links_now)
+                    if why:
+                        notes.append(f"{nm}: {why}")
+                        rej.append(nm)
+                        continue
+                    if len(acc) >= n_now:
+                        break
+                    acc.append(p)
+                    inf.append(info)
+                    seen_norm.add(normalize(nm))
+                time.sleep(2)
+            recs = []
+            for k, (p, info) in enumerate(zip(acc, inf), 1):
+                rid = f"auto_{stamp}_now_{k}"
+                while rid in ids:
+                    rid += "x"
+                ids.add(rid)
+                recs.append(make_record(p, ncat, rid, uid, (info or {}).get("qid"), now_year=this_year))
+            if recs:
+                ok = True
+                if not dry:
+                    ok, j = sb_insert(sb_url, sb_key, token, recs)
+                    if not ok:
+                        notes.append(f"保存失敗: {j}")
+                if ok:
+                    added.extend(recs)
+            log(f"[現代の著名人／{ncat}] 追加 {len(recs)} 名" + ("".join(f"\n    - {n}" for n in notes) if notes else ""))
+            report.append((f"現代／{ncat}", recs, notes))
+            time.sleep(3)
     for cat in todo:
         if gem.exhausted:
             log("Geminiの上限に達したので、ここで止めます。残りの分野は明日以降。")
